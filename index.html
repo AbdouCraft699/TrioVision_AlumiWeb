@@ -3776,81 +3776,104 @@
             };
         }
 
-        async function sendOrderToSupabase(order) {
+        /* Upload each custom (data:) image to Storage. Throws if any upload fails,
+           so an order is never saved without the picture the customer chose. */
+        async function uploadOrderImages(order) {
+            const imageUrls = [];
+            let n = 0;
+            for (const item of order.items) {
+                if (item.image && item.image.startsWith("data:image/")) {
+                    n++;
+                    const base64Data = item.image.split(",")[1];
+                    const byteChars = atob(base64Data);
+                    const byteArray = new Uint8Array(byteChars.length);
+                    for (let i = 0; i < byteChars.length; i++) {
+                        byteArray[i] = byteChars.charCodeAt(i);
+                    }
+                    const fileName = order.id + "_item_" + n + ".png";
+                    const resp = await fetch(SUPABASE_URL + "/storage/v1/object/order-images/" + fileName, {
+                        method: "POST",
+                        headers: {
+                            "apikey": SUPABASE_ANON_KEY,
+                            "Authorization": "Bearer " + SUPABASE_ANON_KEY,
+                            "Content-Type": "image/png"
+                        },
+                        body: byteArray
+                    });
+                    if (!resp.ok) {
+                        throw new Error("Image upload failed (" + resp.status + ")");
+                    }
+                    imageUrls.push(SUPABASE_URL + "/storage/v1/object/public/order-images/" + fileName);
+                } else if (item.image && item.image.startsWith("http")) {
+                    imageUrls.push(item.image);
+                }
+            }
+            return imageUrls;
+        }
+
+        /* Insert the order row. Returns {ok:true} or {ok:false, duplicate:bool, status}. */
+        async function insertOrderRow(order, imageUrls) {
             const itemsArray = order.items.map(it => ({
                 name: it.name,
                 size: it.size || "A4 (30 cm × 21 cm)",
                 quantity: it.quantity,
                 price: it.price
             }));
-
             const itemsFormatted = order.items.map(it =>
                 `${it.name} (${it.size || "A4"}) x${it.quantity} — ${formatPrice(it.price * it.quantity)}`
             ).join("\n");
 
-            /* Upload custom images to Supabase Storage */
-            const imageUrls = [];
-            for (const item of order.items) {
-                if (item.image && item.image.startsWith("data:image/")) {
-                    try {
-                        const base64Data = item.image.split(",")[1];
-                        const byteChars = atob(base64Data);
-                        const byteArray = new Uint8Array(byteChars.length);
-                        for (let i = 0; i < byteChars.length; i++) {
-                            byteArray[i] = byteChars.charCodeAt(i);
-                        }
-                        const fileName = order.id + "_item_" + (imageUrls.length + 1) + ".png";
-                        const resp = await fetch(SUPABASE_URL + "/storage/v1/object/order-images/" + fileName, {
-                            method: "POST",
-                            headers: {
-                                "apikey": SUPABASE_ANON_KEY,
-                                "Authorization": "Bearer " + SUPABASE_ANON_KEY,
-                                "Content-Type": "image/png"
-                            },
-                            body: byteArray
-                        });
-                        if (resp.ok) {
-                            imageUrls.push(SUPABASE_URL + "/storage/v1/object/public/order-images/" + fileName);
-                        }
-                    } catch (e) {
-                        console.warn("Image upload failed:", e);
-                    }
-                } else if (item.image && item.image.startsWith("http")) {
-                    imageUrls.push(item.image);
-                }
-            }
+            const resp = await fetch(SUPABASE_URL + "/rest/v1/orders", {
+                method: "POST",
+                headers: Object.assign({}, supabaseHeaders(), { "Prefer": "return=minimal" }),
+                body: JSON.stringify({
+                    order_code: order.id,
+                    customer_name: order.customer.name,
+                    phone: order.customer.phone,
+                    wilaya: order.customer.wilaya,
+                    city: order.customer.city,
+                    address: order.customer.address,
+                    notes: order.customer.notes || "",
+                    items: itemsArray,
+                    items_formatted: itemsFormatted,
+                    image_urls: imageUrls,
+                    subtotal: order.subtotal,
+                    shipping: order.shipping,
+                    total: order.total,
+                    status: "pending"
+                })
+            });
+            if (resp.ok) return { ok: true };
+            const errText = await resp.text();
+            console.error("❌ Supabase insert error:", resp.status, errText);
+            return { ok: false, status: resp.status, duplicate: resp.status === 409 || /23505/.test(errText) };
+        }
 
-            /* Insert order row */
+        /* Save an order. Resolves true only when the row really is in the database.
+           A duplicate order code (unique index) gets a fresh code, up to 4 attempts. */
+        async function sendOrderToSupabase(order) {
+            let imageUrls;
             try {
-                const resp = await fetch(SUPABASE_URL + "/rest/v1/orders", {
-                    method: "POST",
-                    headers: Object.assign({}, supabaseHeaders(), { "Prefer": "return=minimal" }),
-                    body: JSON.stringify({
-                        order_code: order.id,
-                        customer_name: order.customer.name,
-                        phone: order.customer.phone,
-                        wilaya: order.customer.wilaya,
-                        city: order.customer.city,
-                        address: order.customer.address,
-                        notes: order.customer.notes || "",
-                        items: itemsArray,
-                        items_formatted: itemsFormatted,
-                        image_urls: imageUrls,
-                        subtotal: order.subtotal,
-                        shipping: order.shipping,
-                        total: order.total,
-                        status: "pending"
-                    })
-                });
-                if (!resp.ok) {
-                    const errText = await resp.text();
-                    console.error("❌ Supabase insert error:", resp.status, errText);
-                } else {
-                    console.log("✅ Order saved to Supabase.", order.id);
-                }
+                imageUrls = await uploadOrderImages(order);
             } catch (e) {
-                console.error("❌ Supabase network error:", e);
+                console.error("❌ Image upload failed:", e);
+                return false;
             }
+            for (let attempt = 0; attempt < 4; attempt++) {
+                try {
+                    const r = await insertOrderRow(order, imageUrls);
+                    if (r.ok) {
+                        console.log("✅ Order saved to Supabase.", order.id);
+                        return true;
+                    }
+                    if (!r.duplicate) return false;
+                    order.id = newOrderCode();
+                } catch (e) {
+                    console.error("❌ Supabase network error:", e);
+                    return false;
+                }
+            }
+            return false;
         }
 
         /* =========================================================
@@ -4729,6 +4752,12 @@
             document.getElementById("checkoutTotal").textContent = formatPrice(total);
         }
 
+        let orderSubmitting = false;
+
+        function newOrderCode() {
+            return "ALM-" + Math.floor(100000 + Math.random() * 900000);
+        }
+
         function confirmOrder(event) {
             event.preventDefault();
             if (!selectedWilayaObj) {
@@ -4756,13 +4785,30 @@
                 return;
             }
 
+            if (orderSubmitting) return;
+            orderSubmitting = true;
+            const submitBtn = form.querySelector('button[type="submit"]');
+            const prevBtnHtml = submitBtn ? submitBtn.innerHTML : "";
+            if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = "..."; }
+
             const order = buildOrderObject();
-            sendOrderToSupabase(order);
-            showSuccessView(order);
+            sendOrderToSupabase(order).then(function (saved) {
+                if (saved) {
+                    showSuccessView(order);
+                } else {
+                    showToast("We could not save your order. Your cart is kept — please check your connection and try again.");
+                }
+            }).catch(function (e) {
+                console.error(e);
+                showToast("We could not save your order. Please try again.");
+            }).finally(function () {
+                orderSubmitting = false;
+                if (submitBtn) { submitBtn.disabled = false; submitBtn.innerHTML = prevBtnHtml; }
+            });
         }
 
         function buildOrderObject() {
-            const orderId = "ALM-" + Math.floor(100000 + Math.random() * 900000);
+            const orderId = newOrderCode();
             const subtotal = getTotal();
             const shipping = selectedWilayaObj.fee;
             const total = subtotal + shipping;
