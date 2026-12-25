@@ -8,7 +8,7 @@
 // what exists rather than pretending to be one.
 // ═══════════════════════════════════════════════════════════════════════════
 
-import { Api, ApiError, requireSession } from './api.js'
+import { Api, ApiError, requireSession, sb } from './api.js'
 
 const state = {
   health: null,
@@ -26,6 +26,32 @@ const state = {
 }
 
 const $ = (id) => document.getElementById(id)
+/** Names used as {{ trigger.X }} in a workflow, so the Run box can ask for them. */
+function triggerKeys(definition) {
+  const keys = []
+  for (const m of JSON.stringify(definition || {}).matchAll(/trigger\.([A-Za-z_][A-Za-z0-9_]*)/g)) {
+    if (!keys.includes(m[1])) keys.push(m[1])
+  }
+  return keys
+}
+
+let productOptionsCache = null
+async function loadProductOptions(select) {
+  try {
+    if (!productOptionsCache) {
+      const { data, error } = await sb().from('products').select('id,name,active,created_at').order('created_at', { ascending: false }).limit(100)
+      if (error) throw error
+      productOptionsCache = data || []
+    }
+    select.innerHTML =
+      '<option value="">— choose a product —</option>' +
+      productOptionsCache.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}${p.active === false ? ' (inactive)' : ''}</option>`).join('')
+  } catch (error) {
+    select.innerHTML = '<option value="">Could not load products</option>'
+    console.error(error)
+  }
+}
+
 const esc = (value) =>
   String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
 
@@ -244,7 +270,20 @@ function renderMain() {
           .join('')
       : '<tr><td colspan="5" class="empty">No runs yet.</td></tr>'
 
+    const keys = triggerKeys(w.definition)
+    const inputs = keys.length
+      ? `<div class="row" id="runInputs">
+          ${keys
+            .map((k) =>
+              k === 'product_id'
+                ? `<label class="subtle">Product&nbsp;<select id="in_product_id" data-key="product_id"><option value="">Loading products…</option></select></label>`
+                : `<label class="subtle">${esc(k)}&nbsp;<input data-key="${esc(k)}" placeholder="${esc(k)}"></label>`,
+            )
+            .join('')}
+        </div>`
+      : ''
     body = `
+      ${inputs}
       <div class="row">
         <button class="btn primary" id="runBtn">Run now</button>
         <button class="btn" id="refreshRuns">Refresh</button>
@@ -365,10 +404,23 @@ function renderMain() {
   const run = $('runBtn')
   if (run)
     run.onclick = async () => {
+      const payload = {}
+      let missing = ''
+      box.querySelectorAll('#runInputs [data-key]').forEach((el) => {
+        const v = String(el.value || '').trim()
+        if (!v && !missing) missing = el.dataset.key
+        payload[el.dataset.key] = v
+      })
+      if (missing) {
+        toast(missing === 'product_id' ? 'Choose a product first' : `Fill in "${missing}" first`, 'bad')
+        return
+      }
+      const publishes = JSON.stringify(w.definition || {}).includes('"type":"instagram"')
+      if (publishes && !confirm('This workflow publishes a PUBLIC post on your Instagram account. Continue?')) return
       run.disabled = true
       run.textContent = 'Running…'
       try {
-        const result = await Api.run(w.id, {})
+        const result = await Api.run(w.id, payload)
         toast(`Run ${result.status}${result.error ? `: ${result.error}` : ''}`, result.status === 'succeeded' ? 'ok' : 'bad')
         const runs = await Api.listRuns(w.id)
         state.runs = runs.runs || []
@@ -379,6 +431,9 @@ function renderMain() {
         renderMain()
       }
     }
+
+  const productSelect = $('in_product_id')
+  if (productSelect) loadProductOptions(productSelect)
 
   const refresh = $('refreshRuns')
   if (refresh)
