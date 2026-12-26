@@ -6,7 +6,7 @@
 // ═══════════════════════════════════════════════════════════════════════════
 
 export const SUPABASE_URL = 'https://jcosfmoulzsfqibksnro.supabase.co'
-export const SUPABASE_ANON_KEY = 'sb_publishable_g7paPP8KKvqGFxtu31NcKQ_k7GXcPji'
+export const SUPABASE_ANON_KEY = 'sb_publishable_bDYj2FIRTcssmwxFA4ryqw_EMFofFQE'
 
 const API_BASE = `${SUPABASE_URL}/functions/v1/automation-api`
 
